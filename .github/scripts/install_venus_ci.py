@@ -200,7 +200,7 @@ def _drive_record_mode(
     no_dialog_ticks = 0
 
     def norm(s: str) -> str:
-        return s.replace("&", "").strip().lower()
+        return s.replace("&", "").replace(">", "").replace("<", "").strip().lower()
 
     while time.time() - start < timeout_s:
         inst_pids = _get_installer_pids(proc.pid)
@@ -247,6 +247,11 @@ def _drive_record_mode(
                 if same_sig_count % 15 == 0:
                     print(f"[venus-ci] Still on dialog {title!r} ({same_sig_count * 2}s)...", flush=True)
                     _take_screenshot(screenshots_dir, f"{step_idx:02d}_wait_{same_sig_count}")
+                # If a dialog with enabled buttons hasn't changed after 45 iterations (~90s) and isn't a progress bar, fail fast
+                if same_sig_count >= 45 and not any("cancel" == norm(bt) and len(buttons) == 1 for _, bt, _ in buttons):
+                    print(f"[venus-ci] ERROR: Unhandled dialog {title!r} stalled for 90s!", flush=True)
+                    _take_screenshot(screenshots_dir, f"{step_idx:02d}_stalled")
+                    return 125
 
             clicked = False
             all_text = " ".join(statics).lower()
