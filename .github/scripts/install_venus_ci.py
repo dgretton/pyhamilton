@@ -57,6 +57,8 @@ DIALOG_TITLE_KEYWORDS = (
     "windows security",
     "device driver",
     "driver software",
+    "vector database",
+    "database connection",
 )
 
 
@@ -151,7 +153,7 @@ def _pick_active_dialog(desktop, installer_pids: set[int]):
             tl = title.lower()
             owned = pid in installer_pids
             title_match = any(k in tl for k in DIALOG_TITLE_KEYWORDS)
-            if not owned and not (cls == "#32770" and title_match):
+            if not owned and not title_match:
                 continue
             # Skip InstallShield full-screen blue backdrop window
             if cls == "InstallShield_Win":
@@ -160,10 +162,14 @@ def _pick_active_dialog(desktop, installer_pids: set[int]):
             enabled_btns = [b for b in buttons if b[2]]
             if not enabled_btns:
                 continue
-            # Prefer modal #32770 dialogs (message boxes / wizard pages) and owned processes
+            # Skip progress-bar windows whose only enabled button is Cancel
+            btn_names = {b[1].replace("&", "").strip().lower() for b in enabled_btns}
+            if btn_names == {"cancel"}:
+                continue
+            # Prefer non-progress actionable dialogs (and owned processes)
             score = (
+                2 if owned else 1,
                 2 if cls == "#32770" else 1,
-                2 if owned else 0,
                 len(enabled_btns),
             )
             candidates.append((score, w, title, cls, pid, statics, buttons))
@@ -315,8 +321,11 @@ def _drive_record_mode(
             is_reboot_prompt = any(k in all_text for k in ("restart your computer", "reboot", "restart now"))
             is_cancel_prompt = "cancel" in all_text and "exit setup" in all_text
             is_sql_prompt = ("sql server" in all_text or "for hamilton" in all_text) and "would you like to install" in all_text
+            is_vector_db_dlg = "vector database" in title.lower()
 
-            if is_reboot_prompt or is_cancel_prompt or is_sql_prompt:
+            if is_vector_db_dlg:
+                preferred = ["cancel", "ok", "close"]
+            elif is_reboot_prompt or is_cancel_prompt or is_sql_prompt:
                 preferred = ["no", "finish", "ok", "later"]
             else:
                 preferred = [
