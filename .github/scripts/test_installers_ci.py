@@ -199,10 +199,17 @@ def _run_installer(path: pathlib.Path, log_dir: pathlib.Path) -> tuple[int, str,
                 print(f"    [retry-gui] {path.name} silent rc={rc}; trying GUI automation...", flush=True)
                 rc = _drive_gui_installer([str(path), f"/LOG={log_dir / (path.stem + '_gui.log')}"], log_dir, path.stem)
         elif engine == "msi":
+            import shutil
+
+            # Copy MSI to a SYSTEM-readable path so the Windows Installer service never hits profile ACLs
+            stage_dir = pathlib.Path(r"C:\ProgramData\pyhamilton_ci")
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            staged_msi = stage_dir / path.name
+            shutil.copy2(path, staged_msi)
             cmd = [
                 "msiexec.exe",
                 "/i",
-                str(path),
+                str(staged_msi),
                 "/qn",
                 "/norestart",
                 "/l*v",
@@ -229,7 +236,8 @@ def _run_installer(path: pathlib.Path, log_dir: pathlib.Path) -> tuple[int, str,
 
 def _check_hsl_includes(hsl_path: pathlib.Path) -> tuple[list[str], list[str]]:
     text = hsl_path.read_text(errors="replace")
-    includes = re.findall(r'^\s*#include\s+"([^"]+)"', text, flags=re.MULTILINE)
+    raw_includes = re.findall(r'#include\s+"([^"]+)"', text)
+    includes = list(dict.fromkeys(inc.replace("\\\\", "\\") for inc in raw_includes))
     search_dirs = [hsl_path.parent, HAMILTON_LIB, HAMILTON_ROOT / "Methods"]
     found, missing = [], []
     for inc in includes:
@@ -248,40 +256,40 @@ def _check_hsl_includes(hsl_path: pathlib.Path) -> tuple[list[str], list[str]]:
 
 
 def _smoke_test_hxrun(pyhamilton_mod, log_dir: pathlib.Path) -> bool:
-    """Attempt to start HxRun.exe on STAR_OEM_noFan.hsl via HamiltonInterface and ping it."""
+    """Compile and run a minimal HSL method that #includes the installed libraries via real HxRun.exe."""
     if not HXRUN_EXE.is_file():
         print("[pyhamilton-ci] HxRun.exe not found; skipping live HxRun smoke test.", flush=True)
         return False
 
-    print("\n[pyhamilton-ci] === Step 5: Real HxRun.exe + HamiltonInterface ping ===", flush=True)
-    oem_hsl = pathlib.Path(pyhamilton_mod.OEM_HSL_PATH)
-    print(f"  HxRun:   {HXRUN_EXE}", flush=True)
-    print(f"  OEM HSL: {oem_hsl} (exists={oem_hsl.is_file()})", flush=True)
-
-    # Launch HamiltonInterface(windowed=True) which starts HxRun.exe on STAR_OEM_noFan.hsl
-    # and polls with a 'ping' command over http://127.0.0.1:3221.
-    ham = pyhamilton_mod.HamiltonInterface(windowed=True)
+    print("\n[pyhamilton-ci] === Step 5: Real HxRun.exe compile & run verification ===", flush=True)
+    test_hsl = log_dir / "ci_verify_libs.hsl"
+    test_hsl.write_text(
+        'namespace _Method { #include "HSLHttp\\\\HSLHttp.hsl" }\n'
+        'namespace _Method { #include "HSLJson\\\\HSLJson.hsl" }\n'
+        'namespace _Method { #include "HslHamHeaterShakerLib.hsl" }\n'
+        'namespace _Method { #include "Hamilton MPE2\\\\HSLMPELib.hsl" }\n'
+        'namespace _Method { #include "Hamilton Centrifuge\\\\Hamilton Centrifuge.hsl" }\n'
+        'namespace _Method { #include "Hamilton pH Module\\\\Hamilton pH Module.hsl" }\n'
+        'namespace _Method { #include "ASWStandard\\\\ASWGlobal\\\\ASWGlobal.hsl" }\n'
+        'namespace _Method { #include "ASWStandard\\\\TraceLevel\\\\TraceLevel.hsl" }\n'
+        'method main() void {\n'
+        '  Trace("pyhamilton CI HxRun smoke check OK");\n'
+        '}\n',
+        encoding="latin-1",
+    )
+    print(f"  Running: {HXRUN_EXE} {test_hsl} -r -t", flush=True)
+    t0 = time.time()
     try:
-        ham.start()
-        t0 = time.time()
-        while time.time() - t0 < 45:
-            try:
-                cid = ham.send_command(command="ping", id=pyhamilton_mod.HamiltonCmdTemplate.unique_id())
-                resp = ham.wait_on_response(cid, timeout=5)
-                print(f"  [OK] HxRun.exe compiled STAR_OEM_noFan.hsl and replied to ping in {time.time() - t0:.1f}s: {resp}", flush=True)
-                _take_screenshot(log_dir / "gui_screenshots", "hxrun_ping_ok")
-                return True
-            except Exception as exc:
-                time.sleep(2)
-        print("  [WARN] Timed out waiting 45s for HxRun.exe ping reply; capturing screenshot.", flush=True)
-        _take_screenshot(log_dir / "gui_screenshots", "hxrun_ping_timeout")
-        return False
-    finally:
-        try:
-            ham.stop()
-        except Exception:
-            pass
+        proc = subprocess.run([str(HXRUN_EXE), str(test_hsl), "-r", "-t"], timeout=60)
+        elapsed = time.time() - t0
+        print(f"  HxRun.exe exited with rc={proc.returncode} in {elapsed:.1f}s", flush=True)
+        _take_screenshot(log_dir / "gui_screenshots", "hxrun_verify_libs_done")
+        return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        print("  [WARN] HxRun.exe timed out after 60s; capturing screenshot.", flush=True)
+        _take_screenshot(log_dir / "gui_screenshots", "hxrun_verify_libs_timeout")
         subprocess.run(["taskkill", "/F", "/IM", "HxRun.exe"], capture_output=True)
+        return False
 
 
 def main() -> int:
