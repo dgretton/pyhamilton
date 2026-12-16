@@ -1,4 +1,4 @@
-"""Verify PyHamilton cold-start installer download, silent installation, and VENUS integration."""
+"""Verify PyHamilton cold-start installer download, installation, HSL includes, and HxRun.exe."""
 
 from __future__ import annotations
 
@@ -33,41 +33,198 @@ def _detect_engine(path: pathlib.Path) -> str:
     return "unknown"
 
 
+def _take_screenshot(out_dir: pathlib.Path, label: str) -> None:
+    try:
+        from PIL import ImageGrab
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in label)[:60]
+        ImageGrab.grab().save(out_dir / f"{int(time.time())}_{safe}.png")
+    except Exception:
+        pass
+
+
+def _drive_gui_installer(cmd: list[str] | str, log_dir: pathlib.Path, label: str, timeout_s: int = 120) -> int:
+    """Drive a Win32 installer wizard (InstallShield or custom Inno Setup) via pywinauto."""
+    import psutil
+    from pywinauto import Desktop
+
+    proc = subprocess.Popen(cmd, shell=isinstance(cmd, str))
+    desktop = Desktop(backend="win32")
+    start = time.time()
+    shots = log_dir / "gui_screenshots"
+    last_sig = None
+    stalled = 0
+
+    def norm(s: str) -> str:
+        return s.replace("&", "").replace(">", "").replace("<", "").strip().lower()
+
+    while time.time() - start < timeout_s:
+        pids = set()
+        try:
+            root = psutil.Process(proc.pid)
+            pids.add(root.pid)
+            for c in root.children(recursive=True):
+                pids.add(c.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+        for p in psutil.process_iter(["pid", "name"]):
+            try:
+                nm = (p.info["name"] or "").lower()
+                if nm in ("setup.exe", "issetup.exe", "ikernel.exe", "msiexec.exe") or nm.endswith(".tmp"):
+                    pids.add(p.info["pid"])
+            except Exception:
+                pass
+
+        if proc.poll() is not None and not pids:
+            return proc.returncode
+
+        picked = None
+        for w in desktop.windows(visible_only=True):
+            try:
+                pid = w.process_id()
+                cls = (w.class_name() or "").strip()
+                title = (w.window_text() or "").strip()
+                if cls == "InstallShield_Win":
+                    continue
+                if pid not in pids and not any(k in title.lower() for k in ("setup", "hamilton", "install", "inheco", "ph module", "hhs", "heatershaker")):
+                    continue
+                statics, buttons = [], []
+                for ch in w.children():
+                    if not ch.is_visible():
+                        continue
+                    c_cls = (ch.class_name() or "").lower()
+                    c_txt = (ch.window_text() or "").strip()
+                    if "static" in c_cls and c_txt:
+                        statics.append(c_txt)
+                    elif ("button" in c_cls or "tnewbutton" in c_cls or "tbutton" in c_cls or "tnewradiobutton" in c_cls or "tnewcheckbox" in c_cls) and c_txt:
+                        buttons.append((ch, c_txt, ch.is_enabled()))
+                enabled = [b for b in buttons if b[2]]
+                if not enabled:
+                    continue
+                if {norm(b[1]) for b in enabled} == {"cancel"}:
+                    continue
+                picked = (w, title, cls, statics, buttons)
+                break
+            except Exception:
+                continue
+
+        if picked is None:
+            time.sleep(1.5)
+            continue
+
+        _, title, cls, statics, buttons = picked
+        sig = (title, tuple(statics[:3]), tuple((t, e) for _, t, e in buttons))
+        if sig != last_sig:
+            last_sig = sig
+            stalled = 0
+            print(f"    [gui:{label}] {title!r}: btns={[t for _, t, e in buttons if e]}", flush=True)
+            for st in statics[:4]:
+                print(f"      [text] {' | '.join(st.splitlines())[:180]}", flush=True)
+            _take_screenshot(shots, f"{label}_{title}")
+        else:
+            stalled += 1
+            if stalled >= 25:
+                print(f"    [gui:{label}] Stalled on {title!r}; aborting installer", flush=True)
+                _take_screenshot(shots, f"{label}_stalled")
+                proc.kill()
+                return 125
+
+        clicked = False
+        all_text = " ".join(statics).lower()
+        # Check license / confirmation checkboxes/radios first
+        for ch, bt, en in buttons:
+            if not en:
+                continue
+            nb = norm(bt)
+            if ("i accept" in nb or "accept" in nb) and "do not" not in nb:
+                try:
+                    if ch.get_check_state() == 0:
+                        ch.click()
+                        clicked = True
+                        break
+                except Exception:
+                    pass
+        if clicked:
+            time.sleep(1)
+            continue
+
+        # On "Would you like to download ... now?" abort popups, click No
+        if "download" in all_text and "abort" in all_text:
+            preferred = ["no", "ok", "cancel"]
+        elif "restart" in all_text or "reboot" in all_text:
+            preferred = ["no", "finish", "ok"]
+        else:
+            preferred = ["finish", "install", "next", "yes", "ok", "close"]
+
+        for want in preferred:
+            for ch, bt, en in buttons:
+                if not en:
+                    continue
+                nb = norm(bt)
+                if nb == want or (want == "next" and nb.startswith("next")):
+                    style = ch.get_properties().get("style", 0)
+                    if (style & 0xF) in (2, 3, 4, 5, 6, 7, 9):
+                        continue
+                    print(f"      -> click {bt!r}", flush=True)
+                    ch.click()
+                    clicked = True
+                    break
+            if clicked:
+                break
+        time.sleep(1.5)
+
+    proc.kill()
+    return 124
+
+
 def _run_installer(path: pathlib.Path, log_dir: pathlib.Path) -> tuple[int, str, float]:
     engine = _detect_engine(path)
     log_file = log_dir / f"{path.stem}.log"
     t0 = time.time()
 
-    if engine == "inno":
-        cmd = [
-            str(path),
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/SP-",
-            f"/LOG={log_file}",
-        ]
-        proc = subprocess.run(cmd, timeout=300)
-    elif engine == "msi":
-        cmd = [
-            "msiexec.exe",
-            "/i",
-            str(path),
-            "/qn",
-            "/norestart",
-            "/l*v",
-            str(log_file),
-        ]
-        proc = subprocess.run(cmd, timeout=300)
-    elif engine == "installshield":
-        # InstallShield MSI wrapper (InstallHHSLibrary_V4.4.exe)
-        cmd_str = f'"{path}" /s /v"/qn /norestart /l*v \\"{log_file}\\""'
-        proc = subprocess.run(cmd_str, shell=True, timeout=300)
-    else:
-        raise RuntimeError(f"Unknown installer engine for {path.name}")
+    try:
+        if engine == "inno":
+            cmd = [
+                str(path),
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/SP-",
+                f"/LOG={log_file}",
+            ]
+            proc = subprocess.run(cmd, timeout=90)
+            rc = proc.returncode
+            if rc not in (0, 3010):
+                print(f"    [retry-gui] {path.name} silent rc={rc}; trying GUI automation...", flush=True)
+                rc = _drive_gui_installer([str(path), f"/LOG={log_dir / (path.stem + '_gui.log')}"], log_dir, path.stem)
+        elif engine == "msi":
+            cmd = [
+                "msiexec.exe",
+                "/i",
+                str(path),
+                "/qn",
+                "/norestart",
+                "/l*v",
+                str(log_file),
+            ]
+            proc = subprocess.run(cmd, timeout=180)
+            rc = proc.returncode
+        elif engine == "installshield":
+            iss_out = log_dir / f"{path.stem}.iss"
+            # Try InstallShield record+GUI mode (captures .iss for future silent runs too)
+            rc = _drive_gui_installer(f'"{path}" /r /f1"{iss_out}"', log_dir, path.stem, timeout_s=180)
+        else:
+            raise RuntimeError(f"Unknown installer engine for {path.name}")
+    except subprocess.TimeoutExpired:
+        print(f"    [timeout] {path.name} timed out in silent mode; trying GUI capture...", flush=True)
+        _take_screenshot(log_dir / "gui_screenshots", f"{path.stem}_silent_timeout")
+        # Kill hung silent installer before retrying or moving on
+        subprocess.run(["taskkill", "/F", "/IM", path.name], capture_output=True)
+        rc = 124
 
     elapsed = time.time() - t0
-    return proc.returncode, engine, elapsed
+    return rc, engine, elapsed
 
 
 def _check_hsl_includes(hsl_path: pathlib.Path) -> tuple[list[str], list[str]]:
@@ -90,6 +247,43 @@ def _check_hsl_includes(hsl_path: pathlib.Path) -> tuple[list[str], list[str]]:
     return found, missing
 
 
+def _smoke_test_hxrun(pyhamilton_mod, log_dir: pathlib.Path) -> bool:
+    """Attempt to start HxRun.exe on STAR_OEM_noFan.hsl via HamiltonInterface and ping it."""
+    if not HXRUN_EXE.is_file():
+        print("[pyhamilton-ci] HxRun.exe not found; skipping live HxRun smoke test.", flush=True)
+        return False
+
+    print("\n[pyhamilton-ci] === Step 5: Real HxRun.exe + HamiltonInterface ping ===", flush=True)
+    oem_hsl = pathlib.Path(pyhamilton_mod.OEM_HSL_PATH)
+    print(f"  HxRun:   {HXRUN_EXE}", flush=True)
+    print(f"  OEM HSL: {oem_hsl} (exists={oem_hsl.is_file()})", flush=True)
+
+    # Launch HamiltonInterface(windowed=True) which starts HxRun.exe on STAR_OEM_noFan.hsl
+    # and polls with a 'ping' command over http://127.0.0.1:3221.
+    ham = pyhamilton_mod.HamiltonInterface(windowed=True)
+    try:
+        ham.start()
+        t0 = time.time()
+        while time.time() - t0 < 45:
+            try:
+                cid = ham.send_command(command="ping", id=pyhamilton_mod.HamiltonCmdTemplate.unique_id())
+                resp = ham.wait_on_response(cid, timeout=5)
+                print(f"  [OK] HxRun.exe compiled STAR_OEM_noFan.hsl and replied to ping in {time.time() - t0:.1f}s: {resp}", flush=True)
+                _take_screenshot(log_dir / "gui_screenshots", "hxrun_ping_ok")
+                return True
+            except Exception as exc:
+                time.sleep(2)
+        print("  [WARN] Timed out waiting 45s for HxRun.exe ping reply; capturing screenshot.", flush=True)
+        _take_screenshot(log_dir / "gui_screenshots", "hxrun_ping_timeout")
+        return False
+    finally:
+        try:
+            ham.stop()
+        except Exception:
+            pass
+        subprocess.run(["taskkill", "/F", "/IM", "HxRun.exe"], capture_output=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--log-dir", required=True, type=pathlib.Path)
@@ -106,13 +300,27 @@ def main() -> int:
     print("\n[pyhamilton-ci] === Step 1: download_installers() ===", flush=True)
     paths = pyhamilton.download_installers()
     assert len(paths) == 8, f"Expected 8 installers, got {len(paths)}"
-    # Second call should hit cache cleanly
     paths_cached = pyhamilton.download_installers()
     assert paths_cached == paths
 
-    # 2. Run each installer silently and record delta in C:\Program Files (x86)\HAMILTON
-    print("\n[pyhamilton-ci] === Step 2: Run all 8 installers silently ===", flush=True)
+    # 2. Copy pyhamilton/library (includes ASWStandard!) BEFORE running device installers
+    print("\n[pyhamilton-ci] === Step 2: Copy pyhamilton/library + defaults.json ===", flush=True)
     HAMILTON_LIB.mkdir(parents=True, exist_ok=True)
+    before_copy = _snapshot_tree(HAMILTON_LIB)
+    pyhamilton.recursive_copy(pyhamilton.LIBRARY_DIR, str(HAMILTON_LIB))
+    after_copy = _snapshot_tree(HAMILTON_LIB)
+    print(f"  Copied {len(after_copy - before_copy)} new files into {HAMILTON_LIB}", flush=True)
+
+    config_dir = pathlib.Path.home() / ".pyhamilton"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    src_defaults = pathlib.Path(pyhamilton.PACKAGE_DIR) / "defaults" / "defaults.json"
+    dst_defaults = config_dir / "defaults.json"
+    if src_defaults.is_file():
+        dst_defaults.write_bytes(src_defaults.read_bytes())
+        print(f"  Copied {dst_defaults}", flush=True)
+
+    # 3. Run all 8 installers and record file deltas in C:\Program Files (x86)\HAMILTON
+    print("\n[pyhamilton-ci] === Step 3: Run all 8 Hamilton installers ===", flush=True)
     failures = []
     for p_str in paths:
         p = pathlib.Path(p_str)
@@ -120,7 +328,6 @@ def main() -> int:
         rc, engine, elapsed = _run_installer(p, args.log_dir)
         after = _snapshot_tree(HAMILTON_ROOT)
         added = sorted(after - before)
-        # Exit code 3010 is MSI ERROR_SUCCESS_REBOOT_REQUIRED (install succeeded)
         ok = rc in (0, 3010)
         status = "OK" if ok else "FAIL"
         print(
@@ -135,21 +342,6 @@ def main() -> int:
         if not ok:
             failures.append((p.name, engine, rc))
 
-    # 3. Copy pyhamilton/library and defaults.json (same logic as autoconfig())
-    print("\n[pyhamilton-ci] === Step 3: Copy pyhamilton/library + defaults.json ===", flush=True)
-    before_copy = _snapshot_tree(HAMILTON_LIB)
-    pyhamilton.recursive_copy(pyhamilton.LIBRARY_DIR, str(HAMILTON_LIB))
-    after_copy = _snapshot_tree(HAMILTON_LIB)
-    print(f"  Copied {len(after_copy - before_copy)} new files into {HAMILTON_LIB}", flush=True)
-
-    config_dir = pathlib.Path.home() / ".pyhamilton"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    src_defaults = pathlib.Path(pyhamilton.PACKAGE_DIR) / "defaults" / "defaults.json"
-    dst_defaults = config_dir / "defaults.json"
-    if src_defaults.is_file():
-        dst_defaults.write_bytes(src_defaults.read_bytes())
-        print(f"  Copied {dst_defaults}", flush=True)
-
     # 4. Check all #include paths in STAR_OEM_noFan.hsl
     print("\n[pyhamilton-ci] === Step 4: Verify STAR_OEM_noFan.hsl #includes ===", flush=True)
     oem_hsl = pathlib.Path(pyhamilton.OEM_HSL_PATH)
@@ -160,15 +352,9 @@ def main() -> int:
     for inc in missing:
         print(f"    [MISSING] {inc}", flush=True)
 
-    # 5. Inspect VENUS config + HxRun.exe presence
-    print("\n[pyhamilton-ci] === Step 5: VENUS installation summary ===", flush=True)
-    if HAMILTON_ROOT.exists():
-        for sub in sorted(HAMILTON_ROOT.iterdir()):
-            print(f"  {sub}", flush=True)
-    cfg_dir = HAMILTON_ROOT / "Config"
-    if cfg_dir.exists():
-        for f in sorted(cfg_dir.iterdir())[:25]:
-            print(f"    Config/{f.name}", flush=True)
+    # 5. Attempt real HxRun.exe ping smoke test (report outcome clearly)
+    hxrun_ok = _smoke_test_hxrun(pyhamilton, args.log_dir)
+    print(f"\n[pyhamilton-ci] HxRun.exe ping smoke test: {'PASS' if hxrun_ok else 'NEEDS_INSPECTION'}", flush=True)
 
     if failures:
         print(f"\n[pyhamilton-ci] FAILURES ({len(failures)}): {failures}", flush=True)

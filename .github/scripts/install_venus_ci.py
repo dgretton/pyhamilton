@@ -97,20 +97,44 @@ def _get_installer_pids(root_pid: int | None = None) -> set[int]:
     return pids
 
 
+def _dismiss_known_popups() -> None:
+    """Dismiss any out-of-band dialogs (like Vector Database Connection Settings) during silent install."""
+    try:
+        from pywinauto import Desktop
+
+        desktop = Desktop(backend="win32")
+        for w in desktop.windows(visible_only=True):
+            try:
+                title = (w.window_text() or "").strip()
+                if "vector database" in title.lower():
+                    _, buttons = _inspect_window(w)
+                    for ch, bt, en in buttons:
+                        if en and bt.replace("&", "").strip().lower() == "cancel":
+                            print(f"[venus-ci] Dismissing popup {title!r} -> Cancel", flush=True)
+                            ch.click()
+                            return
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
 def _run_silent(setup_exe: pathlib.Path, iss_path: pathlib.Path, log_path: pathlib.Path, timeout_s: int) -> int:
     cmd_str = f'"{setup_exe}" /s /f1"{iss_path}" /f2"{log_path}"'
     print(f"[venus-ci] Running silent InstallShield: {cmd_str}", flush=True)
     proc = subprocess.Popen(cmd_str, cwd=str(setup_exe.parent))
     start = time.time()
     while time.time() - start < timeout_s:
+        _dismiss_known_popups()
         rc = proc.poll()
         if rc is not None:
             time.sleep(5)
+            _dismiss_known_popups()
             remaining = _get_installer_pids() - {proc.pid}
             if not remaining:
                 break
             print(f"[venus-ci] Waiting for child installer processes: {remaining}", flush=True)
-        time.sleep(5)
+        time.sleep(3)
     else:
         print("[venus-ci] ERROR: Silent VENUS install timed out!", flush=True)
         return 124

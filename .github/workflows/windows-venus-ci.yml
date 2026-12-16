@@ -81,7 +81,7 @@ jobs:
         shell: pwsh
         run: |
           uv venv C:\venus_ci\pyham_venv --python 3.12
-          uv pip install --python C:\venus_ci\pyham_venv\Scripts\python.exe --no-cache "git+https://github.com/dgretton/pyhamilton.git@${{ github.sha }}"
+          uv pip install --python C:\venus_ci\pyham_venv\Scripts\python.exe --no-cache "git+https://github.com/dgretton/pyhamilton.git@${{ github.sha }}" pywinauto psutil pillow
           & C:\venus_ci\pyham_venv\Scripts\python.exe -c "import pyhamilton; print('Imported:', pyhamilton.__file__)"
 
       - name: Download and silently execute all 8 Hamilton installers + verify HSL includes
