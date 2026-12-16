@@ -28,7 +28,7 @@ setup(
     'numpy',
     'Pillow',
     'matplotlib'],
-    package_data={'pyhamilton': ['star-oem/*', 'star-oem/VENUS_Method/*', 'bin/*','library/*','project-template/*',
+    package_data={'pyhamilton': ['star-oem/*', 'star-oem/VENUS_Method/*', 'library/*','project-template/*',
                                  'library/HSLInhecoTEC/*','library/HSLAppsLib/*','library/ASWStandard/*',
                                  'library/ASWStandard/ASWGlobal/*','library/ASWStandard/TraceLevel/*',
                                  'library/DaisyChainedTiltModule/*','library/SchedulingDev/*',]},
