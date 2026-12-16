@@ -45,7 +45,7 @@ INSTALLERS = (
     ('Hamilton.pH.Module.v2.2.exe', '3d76530c218a4d224846e52555a00295e55a72b2b835509a1de5b4d6dea949c7'),
     ('Hamilton.driver.for.Inheco.ODTC.v1.7.exe', '0e7c753ac7e048ab4831644099eb38ddc1b91840807f5dec317eca2ef9f5ba07'),
     ('Setup.for.Hamilton.Centrifuge.v2.0.exe', '0a6aca68ad95718478988fac252f91a027cb7db92478ecbd8ab4cda509dd3c4f'),
-    ('Hamilton.MPE.HSL.Driver.msi', 'a1c7c81762afb3c8fd091a38d9643b35d5d58f35bae4534e44692a868a6b8247'),
+    ('Hamilton.MPE.HSL.Driver.msi', '1047027309717e7300607a9e55a5c5414cc1adb11da0a66958369fa89a97b038'),
 )
 
 exe_http = os.path.join(EXE_DIR, 'Hamilton.HSLHttp.Library.Installer.Version.2.7.exe')
