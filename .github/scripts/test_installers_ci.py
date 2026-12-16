@@ -71,7 +71,12 @@ def _drive_gui_installer(cmd: list[str] | str, log_dir: pathlib.Path, label: str
         for p in psutil.process_iter(["pid", "name"]):
             try:
                 nm = (p.info["name"] or "").lower()
-                if nm in ("setup.exe", "issetup.exe", "ikernel.exe", "msiexec.exe") or nm.endswith(".tmp"):
+                if (
+                    nm in ("setup.exe", "issetup.exe", "ikernel.exe", "msiexec.exe", "dpinst-amd64.exe", "dpinst-x86.exe", "dpinst.exe")
+                    or nm.endswith(".tmp")
+                    or "cdm" in nm
+                    or "ftdi" in nm
+                ):
                     pids.add(p.info["pid"])
             except Exception:
                 pass
@@ -87,7 +92,10 @@ def _drive_gui_installer(cmd: list[str] | str, log_dir: pathlib.Path, label: str
                 title = (w.window_text() or "").strip()
                 if cls == "InstallShield_Win":
                     continue
-                if pid not in pids and not any(k in title.lower() for k in ("setup", "hamilton", "install", "inheco", "ph module", "hhs", "heatershaker")):
+                if pid not in pids and not any(
+                    k in title.lower()
+                    for k in ("setup", "hamilton", "install", "inheco", "ph module", "hhs", "heatershaker", "ftdi", "cdm", "device driver", "extract")
+                ):
                     continue
                 statics, buttons = [], []
                 for ch in w.children():
@@ -155,7 +163,7 @@ def _drive_gui_installer(cmd: list[str] | str, log_dir: pathlib.Path, label: str
         elif "restart" in all_text or "reboot" in all_text:
             preferred = ["no", "finish", "ok"]
         else:
-            preferred = ["finish", "install", "next", "yes", "ok", "close"]
+            preferred = ["finish", "extract", "install", "next", "yes", "ok", "close"]
 
         for want in preferred:
             for ch, bt, en in buttons:
@@ -215,8 +223,8 @@ def _run_installer(path: pathlib.Path, log_dir: pathlib.Path) -> tuple[int, str,
                 "/l*v",
                 str(log_file),
             ]
-            proc = subprocess.run(cmd, timeout=180)
-            rc = proc.returncode
+            # Drive any bundled USB driver sub-installer (e.g. FTDI CDM v2.12.00) spawned by LaunchDriverInstall
+            rc = _drive_gui_installer(cmd, log_dir, path.stem, timeout_s=180)
         elif engine == "installshield":
             iss_out = log_dir / f"{path.stem}.iss"
             # Try InstallShield record+GUI mode (captures .iss for future silent runs too)
@@ -277,12 +285,21 @@ def _smoke_test_hxrun(pyhamilton_mod, log_dir: pathlib.Path) -> bool:
         '}\n',
         encoding="latin-1",
     )
-    print(f"  Running: {HXRUN_EXE} {test_hsl} -r -t", flush=True)
+    print(f"  Running: {HXRUN_EXE} -r -t {test_hsl}", flush=True)
+    log_files_dir = HAMILTON_ROOT / "LogFiles"
+    before_trc = set(log_files_dir.glob("*.trc")) if log_files_dir.is_dir() else set()
     t0 = time.time()
     try:
-        proc = subprocess.run([str(HXRUN_EXE), str(test_hsl), "-r", "-t"], timeout=60)
+        proc = subprocess.run([str(HXRUN_EXE), "-r", "-t", str(test_hsl)], timeout=60)
         elapsed = time.time() - t0
         print(f"  HxRun.exe exited with rc={proc.returncode} in {elapsed:.1f}s", flush=True)
+        if log_files_dir.is_dir():
+            new_trc = sorted(set(log_files_dir.glob("*.trc")) - before_trc)
+            for trc in new_trc:
+                txt = trc.read_text(encoding="latin-1", errors="replace")
+                print(f"  --- Trace {trc.name} ---\n{txt[-1200:]}", flush=True)
+                if "pyhamilton CI HxRun smoke check OK" in txt:
+                    print("  [OK] Confirmed real HxRun.exe executed Trace() after compiling all libraries!", flush=True)
         _take_screenshot(log_dir / "gui_screenshots", "hxrun_verify_libs_done")
         return proc.returncode == 0
     except subprocess.TimeoutExpired:
