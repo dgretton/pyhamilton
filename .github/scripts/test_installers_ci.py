@@ -157,6 +157,14 @@ def _drive_gui_installer(cmd: list[str] | str, log_dir: pathlib.Path, label: str
             time.sleep(1)
             continue
 
+        # On FTDI CDM Drivers self-extractor spawned by MPE MSI's LaunchDriverInstall (IgnoreReturnCode),
+        # dismiss it cleanly since headless CI has no physical FTDI USB hardware.
+        if "ftdi cdm" in title.lower():
+            print(f"      -> dismissing USB driver sub-installer {title!r}", flush=True)
+            subprocess.run(["taskkill", "/F", "/IM", "CDM v2.12.00 WHQL Certified.exe"], capture_output=True)
+            time.sleep(2)
+            continue
+
         # On "Would you like to download ... now?" abort popups, click No
         if "download" in all_text and "abort" in all_text:
             preferred = ["no", "ok", "cancel"]
@@ -303,7 +311,20 @@ def _smoke_test_hxrun(pyhamilton_mod, log_dir: pathlib.Path) -> bool:
         _take_screenshot(log_dir / "gui_screenshots", "hxrun_verify_libs_done")
         return proc.returncode == 0
     except subprocess.TimeoutExpired:
-        print("  [WARN] HxRun.exe timed out after 60s; capturing screenshot.", flush=True)
+        print("  [WARN] HxRun.exe timed out after 60s; inspecting visible windows...", flush=True)
+        try:
+            from pywinauto import Desktop
+
+            for w in Desktop(backend="win32").windows(visible_only=True):
+                t = (w.window_text() or "").strip()
+                if any(k in t.lower() for k in ("hamilton", "hx", "venus", "vector", "run control", "error")):
+                    print(f"    [hxrun-win] {t!r}", flush=True)
+                    for ch in w.children():
+                        ct = (ch.window_text() or "").strip()
+                        if ct:
+                            print(f"      [child] {' | '.join(ct.splitlines())[:180]}", flush=True)
+        except Exception as exc:
+            print(f"    [hxrun-win] inspect error: {exc}", flush=True)
         _take_screenshot(log_dir / "gui_screenshots", "hxrun_verify_libs_timeout")
         subprocess.run(["taskkill", "/F", "/IM", "HxRun.exe"], capture_output=True)
         return False
