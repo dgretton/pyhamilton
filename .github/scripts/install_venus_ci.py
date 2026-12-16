@@ -238,7 +238,7 @@ def _drive_record_mode(
                 same_sig_count = 0
                 print(f"\n[venus-ci] === Dialog #{step_idx}: {title!r} (cls={cls}, pid={pid}) ===", flush=True)
                 for st in statics[:10]:
-                    print(f"  [text] {st[:180]}", flush=True)
+                    print(f"  [text] {' | '.join(st.splitlines())[:220]}", flush=True)
                 for _, bt, en in buttons:
                     print(f"  [btn]  {bt!r} (enabled={en})", flush=True)
                 _take_screenshot(screenshots_dir, f"{step_idx:02d}_{title}")
@@ -287,12 +287,31 @@ def _drive_record_mode(
                 time.sleep(1)
                 continue
 
-            # 3. Handle reboot prompts safely (never reboot the CI VM!)
-            is_reboot_prompt = any(k in all_text for k in ("restart your computer", "reboot", "restart now"))
-            # Avoid canceling or saying Yes to "Cancel setup?"
-            is_cancel_prompt = "cancel" in all_text and "exit setup" in all_text
+            # 2b. On Prerequisite Installation Error dialog, select "Continue Setup" radio before OK
+            if "prerequisite installation error" in title.lower():
+                for ch, bt, en in buttons:
+                    if not en:
+                        continue
+                    nb = norm(bt)
+                    if "continue setup" in nb:
+                        try:
+                            if ch.get_check_state() == 0:
+                                print(f"  -> selecting {bt!r}", flush=True)
+                                ch.click()
+                                clicked = True
+                                break
+                        except Exception:
+                            pass
+                if clicked:
+                    time.sleep(1)
+                    continue
 
-            if is_reboot_prompt or is_cancel_prompt:
+            # 3. Handle special prompts safely (never reboot the CI VM, skip bundled SQL Server 2014 Express)
+            is_reboot_prompt = any(k in all_text for k in ("restart your computer", "reboot", "restart now"))
+            is_cancel_prompt = "cancel" in all_text and "exit setup" in all_text
+            is_sql_prompt = ("sql server" in all_text or "for hamilton" in all_text) and "would you like to install" in all_text
+
+            if is_reboot_prompt or is_cancel_prompt or is_sql_prompt:
                 preferred = ["no", "finish", "ok", "later"]
             else:
                 preferred = [
@@ -351,7 +370,7 @@ def main() -> int:
     parser.add_argument("--setup-exe", required=True, type=pathlib.Path)
     parser.add_argument("--iss", type=pathlib.Path, default=None)
     parser.add_argument("--log-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()
 
     args.log_dir.mkdir(parents=True, exist_ok=True)
