@@ -1,0 +1,99 @@
+name: Windows VENUS & Installers CI
+
+on:
+  push:
+    branches: [master, ci-windows-venus]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  windows-venus-installers:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out pyhamilton (verifying git-lfs works without GIT_LFS_SKIP_SMUDGE)
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Verify no GIT_LFS_SKIP_SMUDGE and no tracked LFS files
+        shell: pwsh
+        run: |
+          if ($env:GIT_LFS_SKIP_SMUDGE) { throw "GIT_LFS_SKIP_SMUDGE should not be set!" }
+          git lfs version
+          $lfsFiles = git lfs ls-files
+          if ($lfsFiles) { throw "Unexpected LFS-tracked files: $lfsFiles" }
+          Write-Host "Clean: zero Git LFS objects in repo."
+
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Download & mount VENUS 4.5 CI fixture ISO
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\venus_ci\logs | Out-Null
+          gh release download ci-venus-4.5 --repo dgretton/pyhamilton -p "*.zip" -D C:\venus_ci
+          $zip = Get-ChildItem C:\venus_ci\*.zip | Select-Object -First 1
+          Write-Host "Extracting $($zip.Name) ($($zip.Length) bytes)..."
+          Expand-Archive -Path $zip.FullName -DestinationPath C:\venus_ci\unpacked -Force
+          Remove-Item $zip.FullName -Force
+          $iso = Get-ChildItem C:\venus_ci\unpacked\*.iso | Select-Object -First 1
+          Write-Host "Mounting $($iso.FullName)..."
+          $mount = Mount-DiskImage -ImagePath $iso.FullName -PassThru
+          $drive = ($mount | Get-Volume).DriveLetter
+          if (-not $drive) { throw "Failed to get drive letter for mounted ISO" }
+          $setupExe = "${drive}:\Microlab_STAR\setup.exe"
+          if (-not (Test-Path $setupExe)) { throw "setup.exe not found at $setupExe" }
+          Write-Host "Mounted at ${drive}:\ -> $setupExe"
+          "VENUS_DRIVE=${drive}" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VENUS_SETUP_EXE=${setupExe}" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install VENUS 4.5 on CI runner
+        shell: pwsh
+        run: |
+          uv venv C:\venus_ci\venv --python 3.12
+          uv pip install --python C:\venus_ci\venv\Scripts\python.exe pywinauto psutil pillow
+          $iss = "$PWD\.github\scripts\venus45_setup.iss"
+          if (Test-Path $iss) {
+            & C:\venus_ci\venv\Scripts\python.exe .github\scripts\install_venus_ci.py `
+              --setup-exe "$env:VENUS_SETUP_EXE" `
+              --iss "$iss" `
+              --log-dir C:\venus_ci\logs
+          } else {
+            & C:\venus_ci\venv\Scripts\python.exe .github\scripts\install_venus_ci.py `
+              --setup-exe "$env:VENUS_SETUP_EXE" `
+              --log-dir C:\venus_ci\logs
+          }
+          Write-Host "VENUS install exit code: $LASTEXITCODE"
+          if (Test-Path "C:\Program Files (x86)\HAMILTON") {
+            Get-ChildItem "C:\Program Files (x86)\HAMILTON" | Format-Table Name, LastWriteTime
+          } else {
+            Write-Warning "C:\Program Files (x86)\HAMILTON does not exist yet!"
+          }
+
+      - name: Install pyhamilton via uv from git (cold start, no GIT_LFS_SKIP_SMUDGE)
+        shell: pwsh
+        run: |
+          uv venv C:\venus_ci\pyham_venv --python 3.12
+          uv pip install --python C:\venus_ci\pyham_venv\Scripts\python.exe --no-cache "git+https://github.com/dgretton/pyhamilton.git@${{ github.sha }}"
+          & C:\venus_ci\pyham_venv\Scripts\python.exe -c "import pyhamilton; print('Imported:', pyhamilton.__file__)"
+
+      - name: Download and silently execute all 8 Hamilton installers + verify HSL includes
+        shell: pwsh
+        run: |
+          & C:\venus_ci\pyham_venv\Scripts\python.exe .github\scripts\test_installers_ci.py `
+            --log-dir C:\venus_ci\logs\installers
+
+      - name: Upload CI logs, screenshots, and recorded setup.iss
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: venus-ci-logs
+          path: C:\venus_ci\logs
+          if-no-files-found: warn
