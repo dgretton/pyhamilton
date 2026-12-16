@@ -4,20 +4,60 @@ Supports two modes:
 1. Silent mode (when a recorded InstallShield response file exists):
    Runs `setup.exe /s /f1"<iss>" /f2"<log>"` and waits for completion.
 2. Record / UI-automation mode (when no `.iss` exists yet):
-   Runs `setup.exe /r /f1"<out_iss>"` and uses Win32/UIA automation to click
-   through the wizard while recording `venus45_setup.iss` and saving dialog
-   transcripts + screenshots as CI artifacts.
+   Runs `setup.exe /r /f1"<out_iss>"` and uses Win32 automation to drive every
+   dialog owned by setup.exe (and its child processes) while recording
+   `venus45_setup.iss` and saving dialog transcripts + screenshots.
 """
 
 from __future__ import annotations
 
 import argparse
-import ctypes
-import os
 import pathlib
 import subprocess
 import sys
 import time
+
+
+INSTALLER_PROC_NAMES = {
+    "setup.exe",
+    "ikernel.exe",
+    "issetup.exe",
+    "msiexec.exe",
+    "sqlsetup.exe",
+    "setup100.exe",
+    "landingpage.exe",
+    "dpinstx64.exe",
+    "dpinstx86.exe",
+    "vcredist_x64.exe",
+    "vcredist_x86.exe",
+    "vcredist_x64_2012.exe",
+    "vcredist_x86_2012.exe",
+    "dxsetup.exe",
+    "xlviewer.exe",
+    "dotnetfx35.exe",
+    "ndp452-kb2901907-x86-x64-allos-enu.exe",
+    "ndp462-kb3151800-x86-x64-allos-enu.exe",
+}
+
+DIALOG_TITLE_KEYWORDS = (
+    "venus",
+    "microlab",
+    "hamilton",
+    "installshield",
+    "setup",
+    "question",
+    "information",
+    "warning",
+    "error",
+    "confirm",
+    "sql server",
+    "directx",
+    "visual c++",
+    "excel viewer",
+    "windows security",
+    "device driver",
+    "driver software",
+)
 
 
 def _take_screenshot(out_dir: pathlib.Path, label: str) -> None:
@@ -29,33 +69,26 @@ def _take_screenshot(out_dir: pathlib.Path, label: str) -> None:
         path = out_dir / f"{int(time.time())}_{safe}.png"
         ImageGrab.grab().save(path)
     except Exception as exc:
-        print(f"[screenshot] skipped ({exc})")
+        print(f"[screenshot] skipped ({exc})", flush=True)
 
 
-def _find_running_setup_pids() -> set[int]:
-    """Return PIDs of setup/InstallShield/msiexec processes we care about."""
+def _get_installer_pids(root_pid: int | None = None) -> set[int]:
+    """Return PIDs of setup.exe, its descendants, and known installer helpers."""
     import psutil
 
-    names = {
-        "setup.exe",
-        "ikernel.exe",
-        "issetup.exe",
-        "msiexec.exe",
-        "sqlsetup.exe",
-        "setup100.exe",
-        "landingpage.exe",
-        "dpinstx64.exe",
-        "dpinstx86.exe",
-        "vcredist_x64.exe",
-        "vcredist_x86.exe",
-        "vcredist_x64_2012.exe",
-        "vcredist_x86_2012.exe",
-        "dxsetup.exe",
-    }
-    pids = set()
+    pids: set[int] = set()
+    if root_pid is not None:
+        try:
+            root = psutil.Process(root_pid)
+            pids.add(root.pid)
+            for child in root.children(recursive=True):
+                pids.add(child.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
     for p in psutil.process_iter(["pid", "name"]):
         try:
-            if (p.info["name"] or "").lower() in names:
+            if (p.info["name"] or "").lower() in INSTALLER_PROC_NAMES:
                 pids.add(p.info["pid"])
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
@@ -63,12 +96,6 @@ def _find_running_setup_pids() -> set[int]:
 
 
 def _run_silent(setup_exe: pathlib.Path, iss_path: pathlib.Path, log_path: pathlib.Path, timeout_s: int) -> int:
-    cmd = [
-        str(setup_exe),
-        "/s",
-        f'/f1"{iss_path}"',
-        f'/f2"{log_path}"',
-    ]
     cmd_str = f'"{setup_exe}" /s /f1"{iss_path}" /f2"{log_path}"'
     print(f"[venus-ci] Running silent InstallShield: {cmd_str}", flush=True)
     proc = subprocess.Popen(cmd_str, cwd=str(setup_exe.parent))
@@ -76,9 +103,8 @@ def _run_silent(setup_exe: pathlib.Path, iss_path: pathlib.Path, log_path: pathl
     while time.time() - start < timeout_s:
         rc = proc.poll()
         if rc is not None:
-            # InstallShield setup.exe sometimes spawns child setup processes and exits early
             time.sleep(5)
-            remaining = _find_running_setup_pids() - {proc.pid}
+            remaining = _get_installer_pids() - {proc.pid}
             if not remaining:
                 break
             print(f"[venus-ci] Waiting for child installer processes: {remaining}", flush=True)
@@ -93,6 +119,61 @@ def _run_silent(setup_exe: pathlib.Path, iss_path: pathlib.Path, log_path: pathl
     else:
         print(f"[venus-ci] WARNING: Log file {log_path} was not created.", flush=True)
     return proc.returncode if proc.returncode is not None else 0
+
+
+def _inspect_window(win):
+    """Return (statics, buttons) for visible children of a Win32 window."""
+    statics = []
+    buttons = []
+    for ch in win.children():
+        try:
+            if not ch.is_visible():
+                continue
+            c_cls = (ch.class_name() or "").lower()
+            c_txt = (ch.window_text() or "").strip()
+            if "static" in c_cls and c_txt:
+                statics.append(c_txt)
+            elif "button" in c_cls and c_txt:
+                buttons.append((ch, c_txt, ch.is_enabled()))
+        except Exception:
+            pass
+    return statics, buttons
+
+
+def _pick_active_dialog(desktop, installer_pids: set[int]):
+    """Pick the best actionable installer dialog (preferring dialogs with buttons)."""
+    candidates = []
+    for w in desktop.windows(visible_only=True):
+        try:
+            title = (w.window_text() or "").strip()
+            cls = (w.class_name() or "").strip()
+            pid = w.process_id()
+            tl = title.lower()
+            owned = pid in installer_pids
+            title_match = any(k in tl for k in DIALOG_TITLE_KEYWORDS)
+            if not owned and not (cls == "#32770" and title_match):
+                continue
+            # Skip InstallShield full-screen blue backdrop window
+            if cls == "InstallShield_Win":
+                continue
+            statics, buttons = _inspect_window(w)
+            enabled_btns = [b for b in buttons if b[2]]
+            if not enabled_btns:
+                continue
+            # Prefer modal #32770 dialogs (message boxes / wizard pages) and owned processes
+            score = (
+                2 if cls == "#32770" else 1,
+                2 if owned else 0,
+                len(enabled_btns),
+            )
+            candidates.append((score, w, title, cls, pid, statics, buttons))
+        except Exception:
+            continue
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1:]
 
 
 def _drive_record_mode(
@@ -116,84 +197,48 @@ def _drive_record_mode(
     step_idx = 0
     last_sig = None
     same_sig_count = 0
+    no_dialog_ticks = 0
 
     def norm(s: str) -> str:
         return s.replace("&", "").strip().lower()
 
     while time.time() - start < timeout_s:
+        inst_pids = _get_installer_pids(proc.pid)
         if proc.poll() is not None:
-            # Give InstallShield children a moment to finish
             time.sleep(5)
-            if not _find_running_setup_pids():
+            inst_pids = _get_installer_pids(None)
+            if not inst_pids:
                 print(f"[venus-ci] setup.exe exited with code {proc.returncode}", flush=True)
                 break
 
         try:
-            windows = desktop.windows(visible_only=True)
+            picked = _pick_active_dialog(desktop, inst_pids)
         except Exception as exc:
             print(f"[venus-ci] window enum error: {exc}", flush=True)
             time.sleep(2)
             continue
 
-        target_win = None
-        for w in windows:
-            try:
-                title = (w.window_text() or "").strip()
-                cls = (w.class_name() or "").strip()
-                if not title:
-                    continue
-                tl = title.lower()
-                if any(
-                    k in tl
-                    for k in (
-                        "venus",
-                        "microlab",
-                        "hamilton",
-                        "installshield",
-                        "setup",
-                        "sql server",
-                        "directx",
-                        "visual c++",
-                        "excel viewer",
-                        "windows security",
-                        "device driver",
-                    )
-                ):
-                    target_win = w
-                    break
-            except Exception:
-                continue
-
-        if target_win is None:
+        if picked is None:
+            no_dialog_ticks += 1
+            if no_dialog_ticks % 15 == 0:
+                elapsed = int(time.time() - start)
+                print(f"[venus-ci] Waiting for dialog ({elapsed}s elapsed, active_pids={sorted(inst_pids)})...", flush=True)
+                _take_screenshot(screenshots_dir, f"nodlg_{elapsed}s")
             time.sleep(2)
             continue
 
-        try:
-            title = target_win.window_text()
-            children = target_win.children()
-            statics = []
-            buttons = []
-            for ch in children:
-                try:
-                    if not ch.is_visible():
-                        continue
-                    c_cls = (ch.class_name() or "").lower()
-                    c_txt = (ch.window_text() or "").strip()
-                    if "static" in c_cls and c_txt:
-                        statics.append(c_txt)
-                    elif "button" in c_cls and c_txt:
-                        buttons.append((ch, c_txt, ch.is_enabled()))
-                except Exception:
-                    pass
+        no_dialog_ticks = 0
+        target_win, title, cls, pid, statics, buttons = picked
 
-            sig = (title, tuple(statics[:4]), tuple((t, e) for _, t, e in buttons))
+        try:
+            sig = (title, cls, tuple(statics[:4]), tuple((t, e) for _, t, e in buttons))
             if sig != last_sig:
                 step_idx += 1
                 last_sig = sig
                 same_sig_count = 0
-                print(f"\n[venus-ci] === Dialog #{step_idx}: {title!r} ===", flush=True)
-                for st in statics[:8]:
-                    print(f"  [text] {st[:160]}", flush=True)
+                print(f"\n[venus-ci] === Dialog #{step_idx}: {title!r} (cls={cls}, pid={pid}) ===", flush=True)
+                for st in statics[:10]:
+                    print(f"  [text] {st[:180]}", flush=True)
                 for _, bt, en in buttons:
                     print(f"  [btn]  {bt!r} (enabled={en})", flush=True)
                 _take_screenshot(screenshots_dir, f"{step_idx:02d}_{title}")
@@ -203,8 +248,10 @@ def _drive_record_mode(
                     print(f"[venus-ci] Still on dialog {title!r} ({same_sig_count * 2}s)...", flush=True)
                     _take_screenshot(screenshots_dir, f"{step_idx:02d}_wait_{same_sig_count}")
 
-            # 1. If there is a license "I accept" radio/checkbox, select it first
             clicked = False
+            all_text = " ".join(statics).lower()
+
+            # 1. License acceptance radio/checkbox
             for ch, bt, en in buttons:
                 if not en:
                     continue
@@ -212,13 +259,12 @@ def _drive_record_mode(
                 if ("i accept" in nb or "accept the terms" in nb) and "do not" not in nb:
                     try:
                         if ch.get_check_state() == 0:
-                            print(f"  -> checking/selecting {bt!r}", flush=True)
+                            print(f"  -> selecting license acceptance {bt!r}", flush=True)
                             ch.click()
                             clicked = True
                             break
                     except Exception:
                         pass
-
             if clicked:
                 time.sleep(1)
                 continue
@@ -237,28 +283,28 @@ def _drive_record_mode(
                             break
                     except Exception:
                         pass
-
             if clicked:
                 time.sleep(1)
                 continue
 
-            # 3. Click progression buttons in priority order
-            preferred = [
-                "finish",
-                "install",
-                "next >",
-                "next",
-                "yes",
-                "ok",
-                "continue",
-                "close",
-            ]
-            # Avoid clicking "Yes" on a standalone reboot prompt
-            all_text = " ".join(statics).lower()
-            is_reboot_prompt = "restart" in all_text or "reboot" in all_text
+            # 3. Handle reboot prompts safely (never reboot the CI VM!)
+            is_reboot_prompt = any(k in all_text for k in ("restart your computer", "reboot", "restart now"))
+            # Avoid canceling or saying Yes to "Cancel setup?"
+            is_cancel_prompt = "cancel" in all_text and "exit setup" in all_text
 
-            if is_reboot_prompt:
+            if is_reboot_prompt or is_cancel_prompt:
                 preferred = ["no", "finish", "ok", "later"]
+            else:
+                preferred = [
+                    "finish",
+                    "install",
+                    "next >",
+                    "next",
+                    "yes",
+                    "ok",
+                    "continue",
+                    "close",
+                ]
 
             for want in preferred:
                 for ch, bt, en in buttons:
@@ -266,7 +312,6 @@ def _drive_record_mode(
                         continue
                     nb = norm(bt)
                     if nb == want or (want == "next" and nb.startswith("next")):
-                        # Don't click radio buttons here
                         style = ch.get_properties().get("style", 0)
                         btn_type = style & 0xF
                         if btn_type in (2, 3, 4, 5, 6, 7, 9):  # checkbox/radio/groupbox
@@ -306,7 +351,7 @@ def main() -> int:
     parser.add_argument("--setup-exe", required=True, type=pathlib.Path)
     parser.add_argument("--iss", type=pathlib.Path, default=None)
     parser.add_argument("--log-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
 
     args.log_dir.mkdir(parents=True, exist_ok=True)
