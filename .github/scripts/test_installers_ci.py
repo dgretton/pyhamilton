@@ -61,11 +61,15 @@ def _drive_gui_installer(cmd: list[str] | str, log_dir: pathlib.Path, label: str
 
     while time.time() - start < timeout_s:
         pids = set()
+        # Processes that mean the installer is still running. A global msiexec.exe is not one:
+        # the Windows Installer service keeps it alive for minutes after an install completes.
+        busy = set()
         try:
             root = psutil.Process(proc.pid)
             pids.add(root.pid)
             for c in root.children(recursive=True):
                 pids.add(c.pid)
+                busy.add(c.pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
         for p in psutil.process_iter(["pid", "name"]):
@@ -78,10 +82,12 @@ def _drive_gui_installer(cmd: list[str] | str, log_dir: pathlib.Path, label: str
                     or "ftdi" in nm
                 ):
                     pids.add(p.info["pid"])
+                    if nm != "msiexec.exe":
+                        busy.add(p.info["pid"])
             except Exception:
                 pass
 
-        if proc.poll() is not None and not pids:
+        if proc.poll() is not None and not busy:
             return proc.returncode
 
         picked = None
@@ -300,16 +306,21 @@ def _smoke_test_hxrun(pyhamilton_mod, log_dir: pathlib.Path) -> bool:
     try:
         proc = subprocess.run([str(HXRUN_EXE), "-r", "-t", str(test_hsl)], timeout=60)
         elapsed = time.time() - t0
+        # HxRun exits 0 even when it refuses to analyze the method (e.g. a checksum error),
+        # so the trace is the only evidence the method ran.
         print(f"  HxRun.exe exited with rc={proc.returncode} in {elapsed:.1f}s", flush=True)
+        ran = False
         if log_files_dir.is_dir():
             new_trc = sorted(set(log_files_dir.glob("*.trc")) - before_trc)
             for trc in new_trc:
                 txt = trc.read_text(encoding="latin-1", errors="replace")
+                (log_dir / trc.name).write_text(txt, encoding="latin-1")
                 print(f"  --- Trace {trc.name} ---\n{txt[-1200:]}", flush=True)
                 if "pyhamilton CI HxRun smoke check OK" in txt:
+                    ran = True
                     print("  [OK] Confirmed real HxRun.exe executed Trace() after compiling all libraries!", flush=True)
         _take_screenshot(log_dir / "gui_screenshots", "hxrun_verify_libs_done")
-        return proc.returncode == 0
+        return ran
     except subprocess.TimeoutExpired:
         print("  [WARN] HxRun.exe timed out after 60s; inspecting visible windows...", flush=True)
         try:
@@ -327,6 +338,11 @@ def _smoke_test_hxrun(pyhamilton_mod, log_dir: pathlib.Path) -> bool:
             print(f"    [hxrun-win] inspect error: {exc}", flush=True)
         _take_screenshot(log_dir / "gui_screenshots", "hxrun_verify_libs_timeout")
         subprocess.run(["taskkill", "/F", "/IM", "HxRun.exe"], capture_output=True)
+        if log_files_dir.is_dir():
+            for trc in sorted(set(log_files_dir.glob("*.trc")) - before_trc):
+                txt = trc.read_text(encoding="latin-1", errors="replace")
+                (log_dir / trc.name).write_text(txt, encoding="latin-1")
+                print(f"  --- Trace {trc.name} ---\n{txt[-1200:]}", flush=True)
         return False
 
 
