@@ -277,6 +277,21 @@ def _check_hsl_includes(hsl_path: pathlib.Path) -> tuple[list[str], list[str]]:
     return found, missing
 
 
+def _venus_signed(text: str, author: str = "pyhamilton-ci") -> bytes:
+    """HSL source with the checksum footer VENUS requires before it will analyze a method.
+
+    CRLF line endings; the footer is the last line, with no newline after it. Its checksum is the
+    CRC32 of every byte up to and including "$$checksum=", and its length field is the footer
+    line's own length (the format venus_interop.files.footer reads and writes)."""
+    import zlib
+
+    body = text.replace("\r\n", "\n").rstrip("\n").replace("\n", "\r\n").encode("latin-1") + b"\r\n"
+    head = (b"// $$author=" + author.encode("latin-1") + b"$$valid=0$$time="
+            + time.strftime("%Y-%m-%d %H:%M").encode() + b"$$checksum=")
+    line = head + b"%08x$$length=" % (zlib.crc32(body + head) & 0xFFFFFFFF)
+    return body + line + b"%03d$$" % (len(line) + len(b"000$$"))
+
+
 def _smoke_test_hxrun(pyhamilton_mod, log_dir: pathlib.Path) -> bool:
     """Compile and run a minimal HSL method that #includes the installed libraries via real HxRun.exe."""
     if not HXRUN_EXE.is_file():
@@ -285,7 +300,7 @@ def _smoke_test_hxrun(pyhamilton_mod, log_dir: pathlib.Path) -> bool:
 
     print("\n[pyhamilton-ci] === Step 5: Real HxRun.exe compile & run verification ===", flush=True)
     test_hsl = log_dir / "ci_verify_libs.hsl"
-    test_hsl.write_text(
+    test_hsl.write_bytes(_venus_signed(
         'namespace _Method { #include "HSLHttp\\\\HSLHttp.hsl" }\n'
         'namespace _Method { #include "HSLJson\\\\HSLJson.hsl" }\n'
         'namespace _Method { #include "HslHamHeaterShakerLib.hsl" }\n'
@@ -296,9 +311,8 @@ def _smoke_test_hxrun(pyhamilton_mod, log_dir: pathlib.Path) -> bool:
         'namespace _Method { #include "ASWStandard\\\\TraceLevel\\\\TraceLevel.hsl" }\n'
         'method main() void {\n'
         '  Trace("pyhamilton CI HxRun smoke check OK");\n'
-        '}\n',
-        encoding="latin-1",
-    )
+        '}\n'
+    ))
     print(f"  Running: {HXRUN_EXE} -r -t {test_hsl}", flush=True)
     log_files_dir = HAMILTON_ROOT / "LogFiles"
     before_trc = set(log_files_dir.glob("*.trc")) if log_files_dir.is_dir() else set()
